@@ -4,6 +4,7 @@ import captainRoutes from "./routes/actions.routes.js";
 import cookieParser from "cookie-parser";
 import rideRoutes from "./routes/rides.routes.js";
 import startKafka from "./kafka/index.kafka.js";
+import internalRoutes from "./routes/internal.routes.js";
 import bulkUpdateLocation from "./utils/bulkUpdate.js";
 
 dotenv.config();
@@ -25,7 +26,8 @@ bulkUpdateLocation();
 
 app.use("/actions", captainRoutes);
 app.use("/rides", rideRoutes);
+app.use("/internal", internalRoutes);
 
-app.listen(Number(process.env.CAPTAIN_SERVICE_PORT), () => {
+app.listen(Number(process.env.CAPTAIN_SERVICE_PORT) || 4002, () => {
     console.log("Captain service is running!");
 })

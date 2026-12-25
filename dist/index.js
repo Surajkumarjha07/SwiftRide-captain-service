@@ -51,7 +51,6 @@ var logInCaptain = async ({ email, password }) => {
     if (!captain || !passwordMatched) {
       throw new Error("Incorrect email or password!");
     }
-    console.log("SECRET_KEY being used:", JSON.stringify(process.env.JWT_SECRET));
     const token = jwt.sign(
       {
         captainId: captain.captainId,
@@ -62,7 +61,7 @@ var logInCaptain = async ({ email, password }) => {
         vehicleNo: captain.vehicle_number,
         isVehicleVerified: captain.vehicle_verified
       },
-      process.env.JWT_SECRET,
+      process.env.CAPTAIN_JWT_SECRET,
       { expiresIn: "1h" }
     );
     return token;
@@ -269,7 +268,7 @@ async function captainAuthenticate(req, res, next) {
     return;
   }
   try {
-    const verified = jwt2.verify(token, process.env.JWT_SECRET);
+    const verified = jwt2.verify(token, process.env.CAPTAIN_JWT_SECRET);
     if (verified) {
       req.captain = verified;
       next();
@@ -388,6 +387,64 @@ redis.on("error", (err) => {
 });
 var redis_default = redis;
 
+// src/utils/internalPost.ts
+var ServiceError = class extends Error {
+  constructor(status, message) {
+    super(message);
+    this.status = status;
+  }
+};
+async function internalPost(url, body, timeoutMs = 1e4) {
+  let response;
+  try {
+    response = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(timeoutMs)
+    });
+  } catch (error) {
+    console.log(`${url} unreachable: `, error.message);
+    throw new ServiceError(503, "Service is unavailable, try again!");
+  }
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    console.log(`${url} failed with ${response.status}: ${data.message}`);
+    const clientError = response.status >= 400 && response.status < 500;
+    throw new ServiceError(clientError ? response.status : 502, clientError && data.message ? data.message : "Something went wrong, try again!");
+  }
+  return data;
+}
+var internalPost_default = internalPost;
+
+// src/utils/rideServiceUrl.ts
+function rideServiceUrl(path) {
+  const host = process.env.RIDE_SERVICE_HOST || "localhost";
+  const port = process.env.RIDE_SERVICE_PORT || "4003";
+  return `http://${host}:${port}${path}`;
+}
+
+// src/services/rides.services/rideAccept.service.ts
+async function rideAccept(captainId, rideId, vehicle, vehicle_number) {
+  const rideData = await redis_default.hgetall(`ride:${rideId}`);
+  rideData.captainId = captainId;
+  rideData.vehicle = vehicle;
+  rideData.vehicle_number = vehicle_number;
+  await internalPost_default(rideServiceUrl("/internal/rides/accept"), { captainId, rideData });
+  await database_default.captains.updateMany({
+    where: { captainId, is_available: availability.AVAILABLE },
+    data: {
+      is_available: availability.UNAVAILABLE
+    }
+  });
+  await redis_default.hset(`rideData:${rideData.userId}`, rideData);
+  await redis_default.hset(`ride:${rideId}`, rideData);
+}
+var rideAccept_service_default = rideAccept;
+
+// src/services/rides.services/rideComplete.service.ts
+import { availability as availability2 } from "@prisma/client";
+
 // src/kafka/producerInIt.ts
 import { Partitioners } from "kafkajs";
 
@@ -408,7 +465,9 @@ var kafkaClient_default = kafka;
 
 // src/kafka/producerInIt.ts
 var producer = kafkaClient_default.producer({
-  createPartitioner: Partitioners.LegacyPartitioner
+  createPartitioner: Partitioners.LegacyPartitioner,
+  // fail quickly, as requests wait for the send
+  retry: { initialRetryTime: 300, retries: 3 }
 });
 async function producerInit() {
   await producer.connect();
@@ -424,49 +483,24 @@ async function sendProducerMessage(topic, data) {
     console.log(`${topic} sent`);
   } catch (error) {
     console.log(`error in sending ${topic}: ${error}`);
+    throw new Error("Could not send the event, try again!");
   }
 }
 var producerTemplate_default = sendProducerMessage;
 
-// src/services/rides.services/rideAccept.service.ts
-async function rideAccept(captainId, rideId, vehicle, vehicle_number) {
-  try {
-    await database_default.captains.updateMany({
-      where: { captainId, is_available: availability.AVAILABLE },
-      data: {
-        is_available: availability.UNAVAILABLE
-      }
-    });
-    const rideData = await redis_default.hgetall(`ride:${rideId}`);
-    rideData.captainId = captainId;
-    rideData.vehicle = vehicle;
-    rideData.vehicle_number = vehicle_number;
-    await redis_default.hset(`rideData:${rideData.userId}`, rideData);
-    await redis_default.hset(`ride:${rideId}`, rideData);
-    await producerTemplate_default("ride-accepted", { captainId, rideData });
-  } catch (error) {
-    if (error instanceof Error) {
-      console.log("Ride accept service error: ", error.message);
-      throw error;
-    }
-  }
-}
-var rideAccept_service_default = rideAccept;
-
 // src/services/rides.services/rideComplete.service.ts
-import { availability as availability2 } from "@prisma/client";
 async function rideComplete(captainId, rideId) {
   try {
+    const rideData = await redis_default.hgetall(`ride:${rideId}`);
+    if (captainId && rideData) {
+      await producerTemplate_default("payment-requested-notify-user", { rideData, captainId });
+    }
     await database_default.captains.updateMany({
       where: { captainId, is_available: availability2.UNAVAILABLE },
       data: {
         is_available: availability2.AVAILABLE
       }
     });
-    const rideData = await redis_default.hgetall(`ride:${rideId}`);
-    if (captainId && rideData) {
-      await producerTemplate_default("payment-requested-notify-user", { rideData, captainId });
-    }
   } catch (error) {
     if (error instanceof Error) {
       console.log("Ride Complete service error: ", error.message);
@@ -518,7 +552,7 @@ async function handleRideAccepted(req, res) {
     });
   } catch (error) {
     if (error instanceof Error) {
-      res.status(400).json({
+      res.status(error instanceof ServiceError ? error.status : 400).json({
         message: error.message || "Internal server error!"
       });
     }
@@ -558,13 +592,11 @@ router2.route("/rideCompleted").post(captainAuth_middleware_default, rideComplet
 var rides_routes_default = router2;
 
 // src/kafka/consumerInIt.ts
-var get_captain_consumer = kafkaClient_default.consumer({ groupId: "get-captain-group" });
 var update_captain_earnings_consumer = kafkaClient_default.consumer({ groupId: "update-captain-earnings" });
 var ride_cancelled_consumer = kafkaClient_default.consumer({ groupId: "ride-cancelled-group-captain" });
 var captain_location_update_consumer = kafkaClient_default.consumer({ groupId: "captain-location-update" });
 async function consumerInit() {
   await Promise.all([
-    get_captain_consumer.connect(),
     update_captain_earnings_consumer.connect(),
     ride_cancelled_consumer.connect(),
     captain_location_update_consumer.connect()
@@ -609,14 +641,14 @@ var locationUpdate_consumer_default = captainLocationUpdate;
 async function captainPaymentHandler({ message }) {
   try {
     const { fare, payment_id, orderId, order, userId, rideId, captainId } = JSON.parse(message.value.toString());
-    const { captain_commission } = order;
+    const { captainCommission } = order;
     await database_default.captains.update({
       where: {
         captainId
       },
       data: {
         total_earnings: {
-          increment: captain_commission
+          increment: captainCommission
         }
       }
     });
@@ -631,7 +663,7 @@ var captainPayment_handler_default = captainPaymentHandler;
 // src/kafka/consumers/captainPayment.consumer.ts
 async function captainPayment() {
   try {
-    await update_captain_earnings_consumer.subscribe({ topic: "update-captain-earnings", fromBeginning: true });
+    await update_captain_earnings_consumer.subscribe({ topic: "payment-settled", fromBeginning: false });
     await update_captain_earnings_consumer.run({
       eachMessage: captainPayment_handler_default
     });
@@ -643,102 +675,21 @@ async function captainPayment() {
 }
 var captainPayment_consumer_default = captainPayment;
 
-// src/utils/findCaptains.ts
-import { availability as availability3, vehicleVerified as vehicleVerified2 } from "@prisma/client";
-import { getBoundsOfDistance } from "geolib";
-async function findCaptains(locationCoordinates, vehicle, radius) {
-  try {
-    const { pickUpLocation_latitude: userLatitude, pickUpLocation_longitude: userLongitude } = locationCoordinates;
-    const radiusInMeter = radius * 1e3;
-    const bounds = getBoundsOfDistance(
-      { latitude: userLatitude, longitude: userLongitude },
-      radiusInMeter
-    );
-    const [sw, ne] = bounds;
-    const captains = await database_default.$queryRaw`
-            SELECT *,
-            ST_DistanceSphere(
-                    ST_MakePoint(${userLongitude}::double precision, ${userLatitude}::double precision),
-                    ST_MakePoint(longitude, latitude)
-            ) AS Distance
-            FROM captains
-            WHERE
-                latitude BETWEEN ${sw.latitude}::double precision AND ${ne.latitude}::double precision
-                AND
-                longitude BETWEEN ${sw.longitude}::double precision AND ${ne.longitude}::double precision
-                AND
-                vehicle_type=${vehicle}::"vehicles"
-                AND
-                is_available=${availability3.AVAILABLE}::"availability"
-                AND
-                vehicle_verified=${vehicleVerified2.VERIFIED}::"vehicleVerified"
-                AND
-                ST_DistanceSphere(
-                    ST_MakePoint(${userLongitude}::double precision, ${userLatitude}::double precision),
-                    ST_MakePoint(longitude, latitude)
-                ) <= ${radiusInMeter}
-                ORDER BY Distance ASC
-            `;
-    return captains;
-  } catch (error) {
-    if (error instanceof Error) {
-      console.log("Find captain service error: ", error.message);
-      throw error;
-    }
-  }
-}
-var findCaptains_default = findCaptains;
-
-// src/kafka/handlers/getCaptain.handler.ts
-async function getCaptainHandler({ message }) {
-  const rideData = JSON.parse(message.value.toString());
-  const { rideId, vehicle } = rideData;
-  const { pickUpLocation_latitude, pickUpLocation_longitude } = rideData;
-  let captains = [];
-  if (pickUpLocation_latitude && pickUpLocation_longitude) {
-    console.log("Finding captains near:", pickUpLocation_latitude, pickUpLocation_longitude);
-    captains = await findCaptains_default({ pickUpLocation_latitude, pickUpLocation_longitude }, vehicle, 5);
-  }
-  console.log("captains found: ", captains);
-  if (captains.length === 0) {
-    await producerTemplate_default("no-captain-found-notify-ride", { rideData });
-    await producerTemplate_default("no-captain-found-notify-gateway", { rideData });
-    await producerTemplate_default("no-captain-found-notify-user", { rideData });
-    return;
-  }
-  await producerTemplate_default("captains-fetched", { captains, rideData });
-  await redis_default.hset(`ride:${rideId}`, rideData);
-}
-var getCaptain_handler_default = getCaptainHandler;
-
-// src/kafka/consumers/getCaptain.consumer.ts
-async function getCaptainRequest() {
-  try {
-    await get_captain_consumer.subscribe({ topic: "get-captains", fromBeginning: true });
-    await get_captain_consumer.run({
-      eachMessage: getCaptain_handler_default
-    });
-  } catch (error) {
-    console.log("error in getting get-captains request: ", error);
-  }
-}
-var getCaptain_consumer_default = getCaptainRequest;
-
 // src/kafka/handlers/rideCancelled.handler.ts
-import { availability as availability4 } from "@prisma/client";
+import { availability as availability3 } from "@prisma/client";
 async function rideCancelledHandler({ message }) {
   try {
     const { rideData } = JSON.parse(message.value.toString());
-    const { captainId } = rideData;
+    const captainId = rideData?.captainId;
+    if (!captainId) return;
     await database_default.captains.update({
       where: {
         captainId
       },
       data: {
-        is_available: availability4.AVAILABLE
+        is_available: availability3.AVAILABLE
       }
     });
-    await producerTemplate_default("ride-cancelled-notify-captain", { rideData });
   } catch (error) {
     throw new Error("Error in getting ride-cancelled handler(captain): " + error.message);
   }
@@ -764,11 +715,12 @@ async function kafkaInit() {
   console.log("Admin connecting...");
   await admin.connect();
   console.log("Admin connected...");
-  const topics = ["ride-cancelled", "captain-location-update", "update-captain-earnings", "get-captains"];
+  const topics = ["ride-cancelled", "captain-location-update", "payment-settled"];
   const existingTopics = await admin.listTopics();
   const topicsToCreate = topics.filter((t) => !existingTopics.includes(t));
   if (topicsToCreate.length > 0) {
     await admin.createTopics({
+      waitForLeaders: true,
       topics: topicsToCreate.map((t) => ({ topic: t, numPartitions: 1 }))
     });
   }
@@ -778,24 +730,119 @@ async function kafkaInit() {
 var kafkaAdmin_default = kafkaInit;
 
 // src/kafka/index.kafka.ts
+var MAX_RETRIES = 5;
+var RETRY_DELAY = 5e3;
 var startKafka = async () => {
-  try {
-    await kafkaAdmin_default();
-    console.log("Consumer initialization...");
-    await consumerInit();
-    console.log("Consumer initialized...");
-    console.log("Producer initialization...");
-    await producerInit();
-    console.log("Producer initializated");
-    await getCaptain_consumer_default();
-    await captainPayment_consumer_default();
-    await locationUpdate_consumer_default();
-    await rideCancelled_consumer_default();
-  } catch (error) {
-    console.log("error in initializing kafka: ", error);
+  for (let attempt = 1; attempt <= MAX_RETRIES; attempt++) {
+    try {
+      await kafkaAdmin_default();
+      console.log("Consumer initialization...");
+      await consumerInit();
+      console.log("Consumer initialized...");
+      console.log("Producer initialization...");
+      await producerInit();
+      console.log("Producer initialized");
+      await captainPayment_consumer_default();
+      await locationUpdate_consumer_default();
+      await rideCancelled_consumer_default();
+      return;
+    } catch (error) {
+      console.error(
+        `Kafka initialization failed (attempt ${attempt}/${MAX_RETRIES})`
+      );
+      if (attempt === MAX_RETRIES) {
+        console.error("Maximum retry attempts reached. Exiting...");
+        throw error;
+      }
+      console.log(`Retrying in ${RETRY_DELAY / 1e3} seconds...`);
+      await new Promise((resolve) => setTimeout(resolve, RETRY_DELAY));
+    }
   }
 };
 var index_kafka_default = startKafka;
+
+// src/routes/internal.routes.ts
+import { Router as Router2 } from "express";
+
+// src/utils/findCaptains.ts
+import { availability as availability4, vehicleVerified as vehicleVerified2 } from "@prisma/client";
+import { getBoundsOfDistance } from "geolib";
+async function findCaptains(locationCoordinates, vehicle, radius) {
+  try {
+    const { pickUpLocation_latitude: userLatitude, pickUpLocation_longitude: userLongitude } = locationCoordinates;
+    const radiusInMeter = radius * 1e3;
+    const bounds = getBoundsOfDistance(
+      { latitude: userLatitude, longitude: userLongitude },
+      radiusInMeter
+    );
+    const [sw, ne] = bounds;
+    const captains = await database_default.$queryRaw`
+            SELECT *,
+            ST_DistanceSphere(
+                    ST_MakePoint(${userLongitude}::double precision, ${userLatitude}::double precision),
+                    ST_MakePoint(longitude, latitude)
+            ) AS Distance
+            FROM captains
+            WHERE
+                latitude BETWEEN ${sw.latitude}::double precision AND ${ne.latitude}::double precision
+                AND
+                longitude BETWEEN ${sw.longitude}::double precision AND ${ne.longitude}::double precision
+                AND
+                vehicle_type=${vehicle}::"vehicles"
+                AND
+                is_available=${availability4.AVAILABLE}::"availability"
+                AND
+                vehicle_verified=${vehicleVerified2.VERIFIED}::"vehicleVerified"
+                AND
+                ST_DistanceSphere(
+                    ST_MakePoint(${userLongitude}::double precision, ${userLatitude}::double precision),
+                    ST_MakePoint(longitude, latitude)
+                ) <= ${radiusInMeter}
+                ORDER BY Distance ASC
+            `;
+    return captains;
+  } catch (error) {
+    if (error instanceof Error) {
+      console.log("Find captain service error: ", error.message);
+      throw error;
+    }
+  }
+}
+var findCaptains_default = findCaptains;
+
+// src/controllers/findCaptains.controller.ts
+async function handleFindCaptains(req, res) {
+  try {
+    const { rideData } = req.body ?? {};
+    if (!rideData?.rideId) {
+      res.status(400).json({
+        message: "ride data is missing!"
+      });
+      return;
+    }
+    const { rideId, vehicle, pickUpLocation_latitude, pickUpLocation_longitude } = rideData;
+    let captains = [];
+    if (pickUpLocation_latitude && pickUpLocation_longitude) {
+      captains = await findCaptains_default({ pickUpLocation_latitude, pickUpLocation_longitude }, vehicle, 10);
+    }
+    if (captains.length > 0) {
+      await redis_default.hset(`ride:${rideId}`, rideData);
+      await producerTemplate_default("captains-fetched", { captains, rideData });
+    }
+    res.status(200).json({ captainsFound: captains.length });
+  } catch (error) {
+    console.log("error in finding captains: ", error.message);
+    res.status(500).json({
+      message: "Could not find captains!"
+    });
+  }
+}
+var findCaptains_controller_default = handleFindCaptains;
+
+// src/routes/internal.routes.ts
+var router3 = Router2();
+router3.post("/find-captains", findCaptains_controller_default);
+var internal_routes_default = router3;
 
 // src/utils/bulkUpdate.ts
 import _ from "lodash";
@@ -848,10 +895,11 @@ app.use(express2.urlencoded({ extended: true }));
 app.get("/", (req, res) => {
   res.send("Hello! I am captain-service");
 });
-index_kafka_default();
+await index_kafka_default();
 bulkUpdate_default();
 app.use("/actions", actions_routes_default);
 app.use("/rides", rides_routes_default);
-app.listen(Number(process.env.PORT), () => {
+app.use("/internal", internal_routes_default);
+app.listen(Number(process.env.CAPTAIN_SERVICE_PORT) || 4002, () => {
   console.log("Captain service is running!");
 });

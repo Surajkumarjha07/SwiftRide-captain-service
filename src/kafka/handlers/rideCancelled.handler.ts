@@ -1,12 +1,14 @@
 import { EachMessagePayload } from "kafkajs";
-import sendProducerMessage from "../producers/producerTemplate.js";
 import prisma from "../../config/database.js";
 import { availability } from "@prisma/client";
 
 async function rideCancelledHandler({ message }: EachMessagePayload) {
     try {
         const { rideData } = JSON.parse(message.value!.toString());
-        const { captainId } = rideData;
+        const captainId = rideData?.captainId;
+
+        // no captain had accepted the ride yet
+        if (!captainId) return;
 
         await prisma.captains.update({
             where: {
@@ -16,8 +18,6 @@ async function rideCancelledHandler({ message }: EachMessagePayload) {
                 is_available: availability.AVAILABLE
             }
         })
-
-        await sendProducerMessage("ride-cancelled-notify-captain", { rideData });
 
     } catch (error) {
         throw new Error("Error in getting ride-cancelled handler(captain): " + (error as Error).message);
