@@ -2,6 +2,7 @@ import { Request, Response } from "express";
 import { rideService } from "../../services/rides.services/index.service.js";
 import CaptainPayload from "../../types/actionPayload.type.js";
 import redis from "../../config/redis.js";
+import { ServiceError } from "../../utils/internalPost.js";
 
 async function handleRideAccepted(req: Request, res: Response) {
     try {
@@ -48,7 +49,7 @@ async function handleRideAccepted(req: Request, res: Response) {
 
     } catch (error) {
         if (error instanceof Error) {
-            res.status(400).json({
+            res.status(error instanceof ServiceError ? error.status : 400).json({
                 message: error.message || "Internal server error!"
             });
         }

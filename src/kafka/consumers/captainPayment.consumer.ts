@@ -3,7 +3,7 @@ import captainPaymentHandler from "../handlers/captainPayment.handler.js";
 
 async function captainPayment() {
     try {
-        await update_captain_earnings_consumer.subscribe({ topic: "update-captain-earnings", fromBeginning: true });
+        await update_captain_earnings_consumer.subscribe({ topic: "payment-settled", fromBeginning: false });
         await update_captain_earnings_consumer.run({
             eachMessage: captainPaymentHandler
         })
