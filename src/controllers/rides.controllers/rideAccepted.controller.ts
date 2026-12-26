@@ -25,7 +25,6 @@ async function handleRideAccepted(req: Request, res: Response) {
 
         const rideData = await redis.hgetall(`ride:${rideId}`);
 
-        console.log("rd: ", rideData);
 
         if (Object.keys(rideData).length === 0) {
             res.status(410).json({
