@@ -491,8 +491,8 @@ var producerTemplate_default = sendProducerMessage;
 // src/services/rides.services/rideComplete.service.ts
 async function rideComplete(captainId, rideId) {
   try {
-    const rideData = await redis_default.hgetall(`ride:${rideId}`);
-    if (captainId && rideData) {
+    const { paid, rideData } = await internalPost_default(rideServiceUrl("/internal/rides/complete"), { rideId, captainId });
+    if (!paid) {
       await producerTemplate_default("payment-requested-notify-user", { rideData, captainId });
     }
     await database_default.captains.updateMany({
@@ -577,7 +577,7 @@ async function handleRideCompleted(req, res) {
     });
   } catch (error) {
     if (error instanceof Error) {
-      res.status(400).json({
+      res.status(error instanceof ServiceError ? error.status : 400).json({
         message: error.message || "Internal server error!"
       });
     }
