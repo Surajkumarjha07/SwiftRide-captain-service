@@ -531,7 +531,6 @@ async function handleRideAccepted(req, res) {
       return;
     }
     const rideData = await redis_default.hgetall(`ride:${rideId}`);
-    console.log("rd: ", rideData);
     if (Object.keys(rideData).length === 0) {
       res.status(410).json({
         message: "ride expired!"
@@ -642,16 +641,23 @@ async function captainPaymentHandler({ message }) {
   try {
     const { fare, payment_id, orderId, order, userId, rideId, captainId } = JSON.parse(message.value.toString());
     const { captainCommission } = order;
-    await database_default.captains.update({
-      where: {
-        captainId
-      },
-      data: {
-        total_earnings: {
-          increment: captainCommission
+    const creditKey = `earnings-credited:${rideId}`;
+    if (!await redis_default.set(creditKey, captainId, "EX", 7 * 24 * 60 * 60, "NX")) return;
+    try {
+      await database_default.captains.update({
+        where: {
+          captainId
+        },
+        data: {
+          total_earnings: {
+            increment: captainCommission
+          }
         }
-      }
-    });
+      });
+    } catch (error) {
+      await redis_default.del(creditKey);
+      throw error;
+    }
   } catch (error) {
     if (error instanceof Error) {
       throw new Error(`Error in update-captain-payment handler: ${error.message}`);
